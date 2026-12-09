@@ -4,13 +4,19 @@ aiogram 3.x + aiosqlite. Запуск: python bot.py
 После оплаты выдаёт пользователю персональный ключ активации.
 """
 import asyncio
+import hashlib
+import hmac
 import html
+import json
 import logging
 import os
 import secrets
 import string
 import tempfile
+import time
 from datetime import datetime, timezone
+from pathlib import Path
+from urllib.parse import parse_qsl
 
 import aiosqlite
 from aiohttp import web
@@ -27,6 +33,7 @@ from aiogram.types import (
     LabeledPrice,
     Message,
     PreCheckoutQuery,
+    WebAppInfo,
 )
 from dotenv import load_dotenv
 
@@ -41,6 +48,9 @@ SUPPORT_USERNAME = os.getenv("SUPPORT_USERNAME", "your_username")  # без @
 PRICE_STARS = int(os.getenv("PRICE_STARS", "20"))
 DB_PATH = os.getenv("DB_PATH", "purchases.db")
 PORT = int(os.getenv("PORT", "8080"))  # для health-check на Render/Koyeb
+SHOP_URL = os.getenv("SHOP_URL", "")  # https-адрес, где открывается этот сервер (index.html)
+CORS_ORIGIN = os.getenv("CORS_ORIGIN", "*")  # если index.html лежит на другом домене
+INDEX_PATH = Path(__file__).with_name("index.html")
 # ========================================================================
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -148,7 +158,10 @@ def generate_key() -> str:
 
 
 def main_menu() -> InlineKeyboardMarkup:
+    shop = ([[InlineKeyboardButton(text="🛍 Открыть магазин", web_app=WebAppInfo(url=SHOP_URL))]]
+            if SHOP_URL.startswith("https://") else [])
     return InlineKeyboardMarkup(inline_keyboard=[
+        *shop,
         [InlineKeyboardButton(text="🎮 Скачать бесплатную демо-версию", url=DEMO_URL)],
         [InlineKeyboardButton(text=f"⭐️ Купить полную версию ({PRICE_STARS} ⭐️)", callback_data="buy")],
         [InlineKeyboardButton(text="🔑 Мой статус / Ключ", callback_data="status")],
@@ -401,19 +414,101 @@ async def admin_restore(message: Message, bot: Bot) -> None:
     await message.answer(f"✅ Восстановлено записей: {added}\nВсего покупок: {count} | {total} ⭐️")
 
 
-# ============================ HEALTH-СЕРВЕР =============================
-async def start_health_server() -> web.AppRunner:
-    app = web.Application()
+# ======================= САЙТ-МАГАЗИН + API (Mini App) ==================
+def verify_init_data(init_data: str, max_age: int = 86400) -> dict | None:
+    """Проверка подписи Telegram Mini App. Возвращает данные пользователя или None."""
+    try:
+        pairs = dict(parse_qsl(init_data, keep_blank_values=True))
+        got_hash = pairs.pop("hash", "")
+        check = "\n".join(f"{k}={v}" for k, v in sorted(pairs.items()))
+        secret = hmac.new(b"WebAppData", BOT_TOKEN.encode(), hashlib.sha256).digest()
+        calc = hmac.new(secret, check.encode(), hashlib.sha256).hexdigest()
+        if not hmac.compare_digest(calc, got_hash):
+            return None
+        if time.time() - int(pairs.get("auth_date", "0")) > max_age:
+            return None
+        return json.loads(pairs["user"])
+    except Exception:  # noqa: BLE001
+        return None
 
-    async def ok(_: web.Request) -> web.Response:
+
+async def _auth(request: web.Request) -> dict:
+    try:
+        data = await request.json()
+    except Exception:  # noqa: BLE001
+        data = {}
+    user = verify_init_data(str(data.get("initData", "")))
+    if not user:
+        raise web.HTTPUnauthorized(text="bad initData")
+    return user
+
+
+def _purchase_json(row: aiosqlite.Row | None) -> dict:
+    if not row:
+        return {"purchased": False}
+    return {"purchased": True, "key": row["license_key"],
+            "date": row["purchased_at"].replace("T", " ") + " UTC"}
+
+
+async def api_config(request: web.Request) -> web.Response:
+    return web.json_response({
+        "game": GAME_NAME, "price": PRICE_STARS, "demo": DEMO_URL,
+        "support": SUPPORT_USERNAME, "bot": request.app["bot_username"],
+    })
+
+
+async def api_status(request: web.Request) -> web.Response:
+    user = await _auth(request)
+    return web.json_response(_purchase_json(await get_purchase(user["id"])))
+
+
+async def api_invoice(request: web.Request) -> web.Response:
+    user = await _auth(request)
+    row = await get_purchase(user["id"])
+    if row:
+        return web.json_response(_purchase_json(row))
+    link = await request.app["bot"].create_invoice_link(
+        title=f"{GAME_NAME} — полная версия",
+        description="Полная версия игры и персональный ключ активации.",
+        payload=f"full_access:{user['id']}",
+        provider_token="",  # для Telegram Stars всегда пустой
+        currency="XTR",
+        prices=[LabeledPrice(label="Полная версия", amount=PRICE_STARS)],
+    )
+    return web.json_response({"purchased": False, "link": link})
+
+
+@web.middleware
+async def cors_middleware(request: web.Request, handler):
+    resp = web.Response() if request.method == "OPTIONS" else await handler(request)
+    resp.headers["Access-Control-Allow-Origin"] = CORS_ORIGIN
+    resp.headers["Access-Control-Allow-Headers"] = "Content-Type"
+    resp.headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
+    return resp
+
+
+async def start_web_server(bot: Bot, bot_username: str) -> web.AppRunner:
+    app = web.Application(middlewares=[cors_middleware])
+    app["bot"], app["bot_username"] = bot, bot_username
+
+    async def health(_: web.Request) -> web.Response:
         return web.Response(text="ok")
 
-    app.router.add_get("/", ok)
-    app.router.add_get("/health", ok)
+    async def index(_: web.Request) -> web.StreamResponse:
+        if INDEX_PATH.exists():
+            return web.FileResponse(INDEX_PATH)
+        return web.Response(text="ok")
+
+    app.router.add_get("/", index)
+    app.router.add_get("/health", health)
+    app.router.add_get("/api/config", api_config)
+    app.router.add_route("OPTIONS", "/api/{tail:.*}", health)
+    app.router.add_post("/api/status", api_status)
+    app.router.add_post("/api/invoice", api_invoice)
     runner = web.AppRunner(app)
     await runner.setup()
     await web.TCPSite(runner, "0.0.0.0", PORT).start()
-    log.info("Health-сервер запущен на порту %s", PORT)
+    log.info("Сайт-магазин и API запущены на порту %s", PORT)
     return runner
 
 
@@ -439,7 +534,8 @@ async def main() -> None:
         except TelegramAPIError:
             pass
 
-    runner = await start_health_server()
+    me = await bot.get_me()
+    runner = await start_web_server(bot, me.username or "")
     try:
         await bot.delete_webhook(drop_pending_updates=True)
         await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
