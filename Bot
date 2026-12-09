@@ -1,21 +1,22 @@
 """
-Telegram-бот продажи доступа к игре за Telegram Stars (XTR).
+Telegram-бот продажи игры за Telegram Stars (XTR).
 aiogram 3.x + aiosqlite. Запуск: python bot.py
+После оплаты выдаёт пользователю персональный ключ активации.
 """
 import asyncio
 import html
 import logging
 import os
 import secrets
-import tempfile
 import string
+import tempfile
 from datetime import datetime, timezone
 
 import aiosqlite
 from aiohttp import web
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.client.default import DefaultBotProperties
-from aiogram.enums import ChatMemberStatus, ParseMode
+from aiogram.enums import ParseMode
 from aiogram.exceptions import TelegramAPIError
 from aiogram.filters import Command, CommandObject, CommandStart
 from aiogram.types import (
@@ -34,7 +35,6 @@ load_dotenv()
 # ============================== НАСТРОЙКИ ==============================
 BOT_TOKEN = os.getenv("BOT_TOKEN", "")
 ADMIN_ID = int(os.getenv("ADMIN_ID", "0"))
-VIP_CHANNEL_ID = int(os.getenv("VIP_CHANNEL_ID", "0"))  # например -1001234567890
 GAME_NAME = os.getenv("GAME_NAME", "Моя игра")
 DEMO_URL = os.getenv("DEMO_URL", "https://example.com/demo")
 SUPPORT_USERNAME = os.getenv("SUPPORT_USERNAME", "your_username")  # без @
@@ -63,7 +63,6 @@ async def init_db() -> None:
                 purchased_at TEXT NOT NULL,
                 stars INTEGER NOT NULL,
                 license_key TEXT NOT NULL UNIQUE,
-                invite_link TEXT,
                 charge_id TEXT NOT NULL UNIQUE
             )
             """
@@ -90,12 +89,6 @@ async def add_purchase(user_id: int, username: str | None, full_name: str,
         await db.commit()
 
 
-async def set_invite_link(user_id: int, link: str) -> None:
-    async with aiosqlite.connect(DB_PATH) as db:
-        await db.execute("UPDATE purchases SET invite_link = ? WHERE user_id = ?", (link, user_id))
-        await db.commit()
-
-
 async def get_stats() -> tuple[int, int]:
     async with aiosqlite.connect(DB_PATH) as db:
         cur = await db.execute("SELECT COUNT(*), COALESCE(SUM(stars), 0) FROM purchases")
@@ -118,8 +111,8 @@ async def merge_backup(path: str) -> int:
         await db.execute("ATTACH DATABASE ? AS old", (path,))
         await db.execute(
             "INSERT OR IGNORE INTO purchases "
-            "(user_id, username, full_name, purchased_at, stars, license_key, invite_link, charge_id) "
-            "SELECT user_id, username, full_name, purchased_at, stars, license_key, invite_link, charge_id "
+            "(user_id, username, full_name, purchased_at, stars, license_key, charge_id) "
+            "SELECT user_id, username, full_name, purchased_at, stars, license_key, charge_id "
             "FROM old.purchases"
         )
         await db.commit()
@@ -142,52 +135,13 @@ async def send_backup(bot: Bot, reason: str) -> None:
         log.error("Не удалось отправить бэкап: %s", e)
 
 
-async def ensure_paid(bot: Bot, user_id: int) -> aiosqlite.Row | None:
-    """
-    Возвращает запись о покупке. Если в БД её нет (например, после сброса диска),
-    но человек состоит в VIP-канале, то покупка автоматически восстанавливается.
-    Так повторная оплата не понадобится.
-    """
-    row = await get_purchase(user_id)
-    if row or user_id == ADMIN_ID:
-        return row
-    try:
-        member = await bot.get_chat_member(VIP_CHANNEL_ID, user_id)
-    except TelegramAPIError:
-        return None
-    if member.status not in {ChatMemberStatus.CREATOR, ChatMemberStatus.ADMINISTRATOR,
-                             ChatMemberStatus.MEMBER}:
-        return None
-    try:
-        await add_purchase(
-            user_id=user_id,
-            username=member.user.username,
-            full_name=member.user.full_name,
-            stars=PRICE_STARS,
-            license_key=generate_key(),
-            charge_id=f"restored-{user_id}",
-        )
-    except aiosqlite.IntegrityError:
-        pass
-    log.info("Покупка %s восстановлена по членству в канале", user_id)
-    try:
-        await bot.send_message(
-            ADMIN_ID,
-            f"♻️ Покупка восстановлена по членству в VIP-канале: "
-            f"<code>{user_id}</code> ({html.escape(member.user.full_name)})",
-        )
-    except TelegramAPIError:
-        pass
-    return await get_purchase(user_id)
-
-
+# ============================== ХЕЛПЕРЫ ================================
 PAY_WARNING = (
     "⚠️ <b>Важно:</b> если вы уже покупали игру, а бот снова просит оплату, "
     "<b>НЕ платите повторно</b>. Напишите в поддержку: /paysupport"
 )
 
 
-# ============================== ХЕЛПЕРЫ ================================
 def generate_key() -> str:
     alphabet = string.ascii_uppercase + string.digits
     return "-".join("".join(secrets.choice(alphabet) for _ in range(4)) for _ in range(4))
@@ -196,8 +150,7 @@ def generate_key() -> str:
 def main_menu() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="🎮 Скачать бесплатную демо-версию", url=DEMO_URL)],
-        [InlineKeyboardButton(text=f"⭐️ Купить полную версию и VIP-канал ({PRICE_STARS} ⭐️)",
-                              callback_data="buy")],
+        [InlineKeyboardButton(text=f"⭐️ Купить полную версию ({PRICE_STARS} ⭐️)", callback_data="buy")],
         [InlineKeyboardButton(text="🔑 Мой статус / Ключ", callback_data="status")],
         [InlineKeyboardButton(text="💬 Поддержка", url=f"https://t.me/{SUPPORT_USERNAME}")],
     ])
@@ -207,49 +160,29 @@ def menu_text() -> str:
     return (
         f"👋 Добро пожаловать!\n\n"
         f"Это бот игры <b>{html.escape(GAME_NAME)}</b>.\n"
-        f"Скачайте бесплатное демо или получите полную версию, ключ активации "
-        f"и доступ в закрытый VIP-канал за <b>{PRICE_STARS} ⭐️</b>."
+        f"Скачайте бесплатное демо или получите полную версию с персональным "
+        f"ключом активации за <b>{PRICE_STARS} ⭐️</b>."
     )
 
 
-async def create_invite(bot: Bot, user_id: int) -> str | None:
-    try:
-        link = await bot.create_chat_invite_link(
-            chat_id=VIP_CHANNEL_ID,
-            name=f"buyer_{user_id}",
-            member_limit=1,
-        )
-        return link.invite_link
-    except TelegramAPIError as e:
-        log.error("Не удалось создать инвайт-ссылку для %s: %s", user_id, e)
-        return None
-
-
-def purchase_text(row: aiosqlite.Row, invite: str | None) -> str:
-    text = (
-        f"✅ <b>Полная версия «{html.escape(GAME_NAME)}» активирована</b>\n\n"
+def purchase_text(row: aiosqlite.Row) -> str:
+    return (
+        f"✅ <b>Полная версия «{html.escape(GAME_NAME)}» куплена</b>\n\n"
         f"🔑 Ваш ключ активации:\n<code>{row['license_key']}</code>\n\n"
-        f"📅 Дата покупки: {row['purchased_at'].replace('T', ' ')} UTC\n"
+        f"📅 Дата покупки: {row['purchased_at'].replace('T', ' ')} UTC\n\n"
+        f"Сохраните ключ. Его всегда можно посмотреть в разделе «Мой статус / Ключ»."
     )
-    if row["charge_id"].startswith("restored-"):
-        text += ("\nℹ️ Данные покупки были восстановлены после сбоя, поэтому ключ мог измениться. "
-                 "Если игра не принимает ключ, напишите в поддержку.\n")
-    if invite:
-        text += f"\n🔒 Персональная одноразовая ссылка в VIP-канал:\n{invite}\n"
-    else:
-        text += "\n⚠️ Ссылка в VIP-канал пока не создана. Нажмите «Мой статус / Ключ» ещё раз или напишите в поддержку."
-    return text
 
 
 async def send_invoice(message: Message) -> None:
     await message.answer(PAY_WARNING)
     await message.answer_invoice(
         title=f"{GAME_NAME} — полная версия",
-        description="Полная версия игры, персональный ключ активации и доступ в закрытый VIP-канал.",
+        description="Полная версия игры и персональный ключ активации.",
         payload=f"full_access:{message.chat.id}",
         provider_token="",  # для Telegram Stars всегда пустой
         currency="XTR",
-        prices=[LabeledPrice(label="Полный доступ", amount=PRICE_STARS)],
+        prices=[LabeledPrice(label="Полная версия", amount=PRICE_STARS)],
     )
 
 
@@ -257,10 +190,9 @@ async def send_invoice(message: Message) -> None:
 @router.message(CommandStart(deep_link=True))
 async def start_deeplink(message: Message, command: CommandObject) -> None:
     if command.args == "buy_from_site":
-        existing = await ensure_paid(message.bot, message.from_user.id)
-        if existing:
+        if await get_purchase(message.from_user.id):
             await message.answer("Вы уже приобрели полную версию 🎉")
-            await show_status(message, message.from_user.id, message.bot)
+            await show_status(message, message.from_user.id)
             return
         await message.answer("👋 Вы пришли с сайта. Оформите покупку ниже — это займёт несколько секунд.")
         await send_invoice(message)
@@ -276,32 +208,27 @@ async def start(message: Message) -> None:
 @router.callback_query(F.data == "buy")
 async def cb_buy(call: CallbackQuery) -> None:
     await call.answer()
-    if await ensure_paid(call.bot, call.from_user.id):
+    if await get_purchase(call.from_user.id):
         await call.message.answer("Вы уже приобрели полную версию 🎉 Нажмите «Мой статус / Ключ».")
         return
     await send_invoice(call.message)
 
 
-async def show_status(message: Message, user_id: int, bot: Bot) -> None:
-    row = await ensure_paid(bot, user_id)
+async def show_status(message: Message, user_id: int) -> None:
+    row = await get_purchase(user_id)
     if not row:
         await message.answer(
-            "У вас пока нет полной версии.\nНажмите «Купить», чтобы получить ключ и доступ в VIP-канал.",
+            "У вас пока нет полной версии.\nНажмите «Купить», чтобы получить ключ активации.",
             reply_markup=main_menu(),
         )
         return
-    invite = row["invite_link"]
-    if not invite:
-        invite = await create_invite(bot, user_id)
-        if invite:
-            await set_invite_link(user_id, invite)
-    await message.answer(purchase_text(row, invite), disable_web_page_preview=True)
+    await message.answer(purchase_text(row))
 
 
 @router.callback_query(F.data == "status")
 async def cb_status(call: CallbackQuery) -> None:
     await call.answer()
-    await show_status(call.message, call.from_user.id, call.bot)
+    await show_status(call.message, call.from_user.id)
 
 
 @router.message(Command("paysupport"))
@@ -315,7 +242,7 @@ async def paysupport(message: Message) -> None:
 # ================================ ОПЛАТА ================================
 @router.pre_checkout_query()
 async def pre_checkout(query: PreCheckoutQuery) -> None:
-    if await ensure_paid(query.bot, query.from_user.id):
+    if await get_purchase(query.from_user.id):
         await query.answer(ok=False,
                            error_message="Вы уже приобрели полную версию. Повторная оплата не нужна.")
         return
@@ -328,10 +255,10 @@ async def successful_payment(message: Message, bot: Bot) -> None:
     user = message.from_user
 
     if await get_purchase(user.id):
-        await show_status(message, user.id, bot)
+        await show_status(message, user.id)
         return
 
-    # 1) запись в БД
+    # 1) запись в БД + генерация ключа
     license_key = generate_key()
     await add_purchase(
         user_id=user.id,
@@ -342,16 +269,11 @@ async def successful_payment(message: Message, bot: Bot) -> None:
         charge_id=sp.telegram_payment_charge_id,
     )
 
-    # 2) одноразовая ссылка в закрытый канал
-    invite = await create_invite(bot, user.id)
-    if invite:
-        await set_invite_link(user.id, invite)
-
-    # 3) ключ + ссылка пользователю
+    # 2) ключ пользователю
     row = await get_purchase(user.id)
-    await message.answer(purchase_text(row, invite), disable_web_page_preview=True)
+    await message.answer(purchase_text(row))
 
-    # 4) уведомление админу
+    # 3) уведомление админу
     count, total = await get_stats()
     uname = f"@{user.username}" if user.username else "без username"
     try:
@@ -362,14 +284,13 @@ async def successful_payment(message: Message, bot: Bot) -> None:
             f"ID: <code>{user.id}</code>\n"
             f"Сумма: {sp.total_amount} ⭐️\n"
             f"Ключ: <code>{license_key}</code>\n"
-            f"Charge ID: <code>{html.escape(sp.telegram_payment_charge_id)}</code>\n"
-            f"Ссылка в канал: {'создана' if invite else '❌ НЕ создана (проверьте права бота)'}\n\n"
+            f"Charge ID: <code>{html.escape(sp.telegram_payment_charge_id)}</code>\n\n"
             f"Всего покупок: {count} | Всего звёзд: {total} ⭐️"
         )
     except TelegramAPIError as e:
         log.error("Не удалось уведомить админа: %s", e)
 
-    # 5) резервная копия базы админу
+    # 4) резервная копия базы админу
     await send_backup(bot, "новая покупка")
 
 
@@ -498,8 +419,8 @@ async def start_health_server() -> web.AppRunner:
 
 # ================================ MAIN ==================================
 async def main() -> None:
-    if not BOT_TOKEN or not ADMIN_ID or not VIP_CHANNEL_ID:
-        raise SystemExit("Заполните BOT_TOKEN, ADMIN_ID и VIP_CHANNEL_ID в .env")
+    if not BOT_TOKEN or not ADMIN_ID:
+        raise SystemExit("Заполните BOT_TOKEN и ADMIN_ID в .env")
 
     await init_db()
     bot = Bot(token=BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
@@ -513,8 +434,7 @@ async def main() -> None:
             await bot.send_message(
                 ADMIN_ID,
                 "ℹ️ База покупок пуста (первый запуск или сброс диска).\n"
-                "Если это сброс, отправьте боту последний файл purchases.db с подписью /restore. "
-                "Также бот автоматически подхватит покупателей, которые уже состоят в VIP-канале.",
+                "Если это сброс, отправьте боту последний файл purchases.db с подписью /restore.",
             )
         except TelegramAPIError:
             pass
