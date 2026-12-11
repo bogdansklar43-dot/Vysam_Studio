@@ -25,6 +25,8 @@ from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
 from aiogram.exceptions import TelegramAPIError, TelegramForbiddenError, TelegramRetryAfter
 from aiogram.filters import Command, CommandObject, CommandStart
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import (
     CallbackQuery,
     FSInputFile,
@@ -102,6 +104,14 @@ async def init_db() -> None:
                 contact TEXT,
                 client_info TEXT,
                 created_at TEXT NOT NULL
+            )
+            """
+        )
+        await db.execute(
+            """
+            CREATE TABLE IF NOT EXISTS support_threads (
+                admin_msg_id INTEGER PRIMARY KEY,
+                user_id INTEGER NOT NULL
             )
             """
         )
@@ -195,6 +205,20 @@ async def add_bug(user_id: int | None, username: str | None, title: str, body: s
         return int(cur.lastrowid)
 
 
+async def save_thread(admin_msg_id: int, user_id: int) -> None:
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("INSERT OR REPLACE INTO support_threads (admin_msg_id, user_id) VALUES (?, ?)",
+                         (admin_msg_id, user_id))
+        await db.commit()
+
+
+async def get_thread_user(admin_msg_id: int) -> int | None:
+    async with aiosqlite.connect(DB_PATH) as db:
+        cur = await db.execute("SELECT user_id FROM support_threads WHERE admin_msg_id = ?", (admin_msg_id,))
+        row = await cur.fetchone()
+        return int(row[0]) if row else None
+
+
 async def last_bugs(limit: int = 10) -> list[aiosqlite.Row]:
     async with aiosqlite.connect(DB_PATH) as db:
         db.row_factory = aiosqlite.Row
@@ -262,10 +286,9 @@ def main_menu() -> InlineKeyboardMarkup:
         buy_row = [[InlineKeyboardButton(text="🔔 Сообщить мне о выходе", callback_data="notify")]]
     return InlineKeyboardMarkup(inline_keyboard=[
         *shop,
-        [InlineKeyboardButton(text="🎮 Скачать бесплатную демо-версию", url=DEMO_URL)],
         *buy_row,
         [InlineKeyboardButton(text="🔑 Мой статус / Ключ", callback_data="status")],
-        [InlineKeyboardButton(text="💬 Поддержка", url=f"https://t.me/{SUPPORT_USERNAME}")],
+        [InlineKeyboardButton(text="💬 Поддержка / сообщить о баге", callback_data="support")],
     ])
 
 
@@ -285,7 +308,7 @@ def menu_text() -> str:
     return (
         f"👋 Добро пожаловать!\n\n"
         f"Это бот игры <b>{html.escape(GAME_NAME)}</b>.\n"
-        f"Скачайте бесплатное демо или получите полную версию с персональным "
+        f"Получите полную версию с персональным "
         f"ключом активации за <b>{PRICE_STARS} ⭐️</b>."
     )
 
@@ -319,7 +342,11 @@ async def send_invoice(message: Message) -> None:
 
 # ============================ ПОЛЬЗОВАТЕЛЬСКИЕ ==========================
 @router.message(CommandStart(deep_link=True))
-async def start_deeplink(message: Message, command: CommandObject) -> None:
+async def start_deeplink(message: Message, command: CommandObject, state: FSMContext) -> None:
+    await state.clear()
+    if command.args == "support":
+        await begin_support(message, state)
+        return
     if command.args == "notify":
         u = message.from_user
         await set_subscribed(u.id, u.username, u.full_name, True)
@@ -341,7 +368,8 @@ async def start_deeplink(message: Message, command: CommandObject) -> None:
 
 
 @router.message(CommandStart())
-async def start(message: Message) -> None:
+async def start(message: Message, state: FSMContext) -> None:
+    await state.clear()
     await message.answer(menu_text(), reply_markup=main_menu())
 
 
@@ -379,11 +407,74 @@ async def cb_status(call: CallbackQuery) -> None:
 
 
 @router.message(Command("paysupport"))
-async def paysupport(message: Message) -> None:
-    await message.answer(
-        f"По вопросам оплаты и возвратов пишите: @{SUPPORT_USERNAME}\n"
-        f"Укажите ваш Telegram ID: <code>{message.from_user.id}</code>"
-    )
+async def paysupport(message: Message, state: FSMContext) -> None:
+    await begin_support(message, state)
+
+
+# ============================== ПОДДЕРЖКА (в чате) ======================
+class SupportState(StatesGroup):
+    waiting = State()
+
+
+SUPPORT_PROMPT = (
+    "💬 <b>Поддержка</b>\n\n"
+    "Опишите проблему или баг одним сообщением: что делали и что пошло не так. "
+    "Можно приложить скриншот или видео.\n\n"
+    "Отмена — /cancel"
+)
+
+
+async def begin_support(message: Message, state: FSMContext) -> None:
+    await state.set_state(SupportState.waiting)
+    await message.answer(SUPPORT_PROMPT)
+
+
+@router.callback_query(F.data == "support")
+async def cb_support(call: CallbackQuery, state: FSMContext) -> None:
+    await call.answer()
+    await begin_support(call.message, state)
+
+
+@router.message(Command("support"))
+async def cmd_support(message: Message, state: FSMContext) -> None:
+    await begin_support(message, state)
+
+
+@router.message(Command("cancel"))
+async def cmd_cancel(message: Message, state: FSMContext) -> None:
+    if await state.get_state():
+        await state.clear()
+        await message.answer("Отменено.", reply_markup=main_menu())
+
+
+@router.message(SupportState.waiting)
+async def support_submit(message: Message, state: FSMContext, bot: Bot) -> None:
+    u = message.from_user
+    if not _rate_ok(f"u{u.id}"):
+        await state.clear()
+        await message.answer("Слишком много обращений за последний час. Попробуйте чуть позже.")
+        return
+    text = (message.text or message.caption or "").strip()
+    title = (text.splitlines()[0][:100] if text else "Вложение без текста")
+    bug_id = await add_bug(u.id, u.username, title, text[:2000] or "[вложение]", "", "telegram")
+    who = f"@{u.username}" if u.username else u.full_name
+    try:
+        head = await bot.send_message(
+            ADMIN_ID,
+            f"🐞 <b>Обращение #{bug_id}</b> от {html.escape(who)} (ID <code>{u.id}</code>)\n"
+            f"Чтобы ответить, сделайте «Ответить» на это или следующее сообщение.",
+        )
+        copy = await message.copy_to(ADMIN_ID)
+        await save_thread(head.message_id, u.id)
+        await save_thread(copy.message_id, u.id)
+    except TelegramAPIError as e:
+        log.error("Не удалось передать обращение админу: %s", e)
+        await state.clear()
+        await message.answer("❌ Не получилось отправить. Попробуйте ещё раз немного позже.")
+        return
+    await state.clear()
+    await message.answer("✅ Спасибо! Сообщение передано разработчику. Ответ придёт сюда, в чат.",
+                         reply_markup=main_menu())
 
 
 # ================================ ОПЛАТА ================================
@@ -566,6 +657,25 @@ async def admin_restore(message: Message, bot: Bot) -> None:
     await message.answer(f"✅ Восстановлено записей: {added}\nВсего покупок: {count} | {total} ⭐️")
 
 
+@admin_router.message(F.reply_to_message)
+async def admin_reply(message: Message, bot: Bot) -> None:
+    """Ответ админа реплаем на обращение уходит пользователю."""
+    if message.text and message.text.startswith("/"):
+        return
+    uid = await get_thread_user(message.reply_to_message.message_id)
+    if not uid:
+        return
+    try:
+        if message.text:
+            await bot.send_message(uid, f"💬 <b>Ответ поддержки</b>\n\n{html.escape(message.text)}")
+        else:
+            await bot.send_message(uid, "💬 <b>Ответ поддержки</b>")
+            await message.copy_to(uid)
+        await message.answer("✅ Отправлено пользователю.")
+    except TelegramAPIError as e:
+        await message.answer(f"❌ Не доставлено: {html.escape(str(e))}")
+
+
 # ======================= САЙТ-МАГАЗИН + API (Mini App) ==================
 def verify_init_data(init_data: str, max_age: int = 86400) -> dict | None:
     """Проверка подписи Telegram Mini App. Возвращает данные пользователя или None."""
@@ -642,42 +752,6 @@ def _rate_ok(key: str) -> bool:
     return True
 
 
-async def api_bug(request: web.Request) -> web.Response:
-    """Баг-репорт со страницы «Поддержка». Работает и из Telegram, и из обычного браузера."""
-    try:
-        data = await request.json()
-    except Exception:  # noqa: BLE001
-        raise web.HTTPBadRequest(text="bad json")
-    if str(data.get("website", "")).strip():  # honeypot для ботов
-        return web.json_response({"ok": True})
-    title = str(data.get("title", "")).strip()[:100]
-    body = str(data.get("body", "")).strip()[:2000]
-    contact = str(data.get("contact", "")).strip()[:100]
-    client_info = str(data.get("ua", "")).strip()[:200]
-    if len(title) < 3 or len(body) < 10:
-        raise web.HTTPBadRequest(text="too short")
-
-    user = verify_init_data(str(data.get("initData", ""))) if data.get("initData") else None
-    ip = (request.headers.get("X-Forwarded-For", "").split(",")[0].strip() or request.remote or "?")
-    if not _rate_ok(f"u{user['id']}" if user else f"ip{ip}"):
-        raise web.HTTPTooManyRequests(text="rate limit")
-
-    uid, uname = (user["id"], user.get("username")) if user else (None, None)
-    bug_id = await add_bug(uid, uname, title, body, contact, client_info)
-    who = (f"@{uname}" if uname else f"ID {uid}") if user else "аноним (браузер)"
-    try:
-        await request.app["bot"].send_message(
-            ADMIN_ID,
-            f"🐞 <b>Баг #{bug_id}</b>: {html.escape(title)}\n"
-            f"От: {html.escape(who)}"
-            + (f"\nСвязь: {html.escape(contact)}" if contact else "")
-            + f"\n\n{html.escape(body)}"
-            + (f"\n\n<i>{html.escape(client_info)}</i>" if client_info else ""),
-        )
-    except TelegramAPIError as e:
-        log.error("Не удалось отправить баг админу: %s", e)
-    return web.json_response({"ok": True, "id": bug_id})
-
 
 async def api_status(request: web.Request) -> web.Response:
     user = await _auth(request)
@@ -730,7 +804,6 @@ async def start_web_server(bot: Bot, bot_username: str) -> web.AppRunner:
     app.router.add_post("/api/status", api_status)
     app.router.add_post("/api/invoice", api_invoice)
     app.router.add_post("/api/notify", api_notify)
-    app.router.add_post("/api/bug", api_bug)
     runner = web.AppRunner(app)
     await runner.setup()
     await web.TCPSite(runner, "0.0.0.0", PORT).start()

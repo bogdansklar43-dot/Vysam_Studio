@@ -368,7 +368,6 @@ function viewGame(g) {
       <p class="note" id="note"></p>
     </div>`}
 
-    <a class="btn ghost" id="demo" href="#" target="_blank" rel="noopener">Скачать бесплатное демо</a>
     <p class="desc">${esc(g.about)}</p>`;
 }
 
@@ -376,27 +375,17 @@ function viewSupport() {
   document.title = "Поддержка — Vysam Studio";
   return `
     <h1 class="page">Поддержка</h1>
-    <p class="lead">Нашли баг или что-то не работает? Опишите проблему — отчёт сразу придёт разработчику.</p>
+    <p class="lead">Нашли баг или что-то не работает? Напишите нам прямо в Telegram — отвечаем в том же чате.</p>
 
     <div class="box" style="margin-top:0">
       <p class="eyebrow">Сообщить о баге</p>
-      <div id="bugWrap">
-        <form id="bugForm" novalidate>
-          <label>Коротко, что случилось
-            <input id="bugTitle" maxlength="100" required placeholder="Например: игра вылетает в зеркальном коридоре">
-          </label>
-          <label>Подробности
-            <textarea id="bugBody" maxlength="2000" required placeholder="Что вы делали, что ожидали и что произошло. Если можно — версия игры и система (Windows/Linux)."></textarea>
-            <span class="count" id="bugCount">0 / 2000</span>
-          </label>
-          <label>Как с вами связаться <small>(необязательно)</small>
-            <input id="bugContact" maxlength="100" placeholder="@username или почта">
-          </label>
-          <div class="hp" aria-hidden="true"><label>Сайт<input id="bugWebsite" tabindex="-1" autocomplete="off"></label></div>
-          <button class="btn" id="bugSend" type="submit">Отправить отчёт</button>
-          <p class="msg" id="bugMsg" role="status"></p>
-        </form>
-      </div>
+      <ul>
+        <li>Опишите, что случилось, одним сообщением</li>
+        <li>Можно приложить скриншот или видео</li>
+        <li>Ответ придёт сообщением от бота</li>
+      </ul>
+      <button class="btn" id="supportBtn" type="button">💬 Написать в поддержку</button>
+      <p class="note" id="supportNote"></p>
     </div>
 
     <section>
@@ -405,10 +394,6 @@ function viewSupport() {
       <details><summary>Где взять звёзды?</summary><p>Звёзды покупаются в самом Telegram: в окне оплаты нажмите «Пополнить» и выберите способ оплаты.</p></details>
       <details><summary>Меня просят заплатить второй раз</summary><p>Не платите повторно. Откройте магазин из Telegram — ключ покажется сразу. Если нет, напишите в поддержку и укажите свой Telegram ID.</p></details>
       <details><summary>Как сделать возврат?</summary><p>Напишите в поддержку, мы ответим в личных сообщениях.</p></details>
-    </section>
-
-    <section>
-      <a class="btn ghost" id="supportLink" href="#" target="_blank" rel="noopener" style="margin-top:0">Написать в Telegram</a>
     </section>`;
 }
 
@@ -480,20 +465,45 @@ async function buy() {
   }
 }
 
+function botLink(start) { return cfg && cfg.bot ? "https://t.me/" + cfg.bot + "?start=" + start : ""; }
+
+// Открывает чат с ботом (внутри Telegram — без выхода из приложения).
+function openBot(start) {
+  const link = botLink(start); if (!link) return false;
+  if (tg && tg.openTelegramLink) tg.openTelegramLink(link); else window.open(link, "_blank", "noopener");
+  return true;
+}
+
+async function ensureCfg() {
+  if (cfg) return true;
+  try { applyConfig(await api("/api/config")); } catch (e) {}
+  return !!cfg;
+}
+
 async function setupNotify() {
   const b = $("notify"), note = $("notifyNote");
   if (!b) return;
+
+  // Из обычного браузера: сообщение приходит от бота, поэтому ведём в Telegram.
   if (!inTelegram) {
-    // Сообщение приходит от бота, поэтому из браузера ведём в Telegram.
-    const a = document.createElement("a");
-    a.className = "btn"; a.id = "notify";
-    a.target = "_blank"; a.rel = "noopener";
-    a.textContent = "🔔 Получить сообщение о выходе в Telegram";
-    a.href = cfg && cfg.bot ? "https://t.me/" + cfg.bot + "?start=notify" : "#";
-    b.replaceWith(a);
-    note.textContent = "Откроется чат с ботом — нажмите «Запустить», и он напишет вам, когда игра выйдет.";
+    b.textContent = "🔔 Получить сообщение о выходе в Telegram";
+    note.textContent = "Откроется чат с ботом — нажмите «Запустить», и он напишет, когда игра выйдет.";
+    if (botLink("notify")) {
+      const a = document.createElement("a");
+      a.className = "btn"; a.id = "notify"; a.target = "_blank"; a.rel = "noopener";
+      a.textContent = b.textContent; a.href = botLink("notify");
+      b.replaceWith(a);
+    } else {
+      b.onclick = async () => {
+        b.disabled = true; note.textContent = "Соединяемся…";
+        if (await ensureCfg()) location.href = botLink("notify");
+        else { note.textContent = "Сервер не отвечает. Обновите страницу и попробуйте ещё раз."; b.disabled = false; }
+      };
+    }
     return;
   }
+
+  // Внутри Telegram: подписываем сразу. Если API не ответил — запасной путь через бота.
   let on = false;
   const paint = () => {
     b.classList.toggle("on", on);
@@ -505,8 +515,31 @@ async function setupNotify() {
   b.disabled = false; paint();
   b.onclick = async () => {
     b.disabled = true;
-    try { on = (await api("/api/notify", {initData, on: !on})).subscribed; paint(); }
-    catch (e) { note.textContent = "Не получилось. Попробуйте ещё раз."; }
+    try {
+      on = (await api("/api/notify", {initData, on: !on})).subscribed; paint();
+      if (tg && tg.HapticFeedback) tg.HapticFeedback.notificationOccurred("success");
+    } catch (e) {
+      await ensureCfg();
+      if (!on && openBot("notify")) note.textContent = "Нажмите «Запустить» в чате с ботом — и подписка включится.";
+      else note.textContent = "Не получилось. Попробуйте ещё раз чуть позже.";
+    }
+    b.disabled = false;
+  };
+}
+
+async function setupSupport() {
+  const b = $("supportBtn"), note = $("supportNote");
+  if (!b) return;
+  if (!inTelegram && botLink("support")) {
+    const a = document.createElement("a");
+    a.className = "btn"; a.id = "supportBtn"; a.target = "_blank"; a.rel = "noopener";
+    a.textContent = b.textContent; a.href = botLink("support");
+    b.replaceWith(a);
+    return;
+  }
+  b.onclick = async () => {
+    b.disabled = true;
+    if (!(await ensureCfg()) || !openBot("support")) note.textContent = "Сервер не отвечает. Обновите страницу и попробуйте ещё раз.";
     b.disabled = false;
   };
 }
@@ -531,38 +564,11 @@ async function setupBuy() {
   }
 }
 
-function setupBugForm() {
-  const form = $("bugForm"); if (!form) return;
-  const body = $("bugBody"), count = $("bugCount"), msg = $("bugMsg"), send = $("bugSend");
-  body.oninput = () => { count.textContent = body.value.length + " / 2000"; };
-  const note = (t, kind) => { msg.textContent = t; msg.className = "msg" + (kind ? " " + kind : ""); };
-  form.onsubmit = async e => {
-    e.preventDefault();
-    const title = $("bugTitle").value.trim(), text = body.value.trim();
-    if (title.length < 3) return note("Напишите заголовок хотя бы из 3 символов.", "err");
-    if (text.length < 10) return note("Опишите проблему подробнее (минимум 10 символов).", "err");
-    send.disabled = true; note("Отправляем…");
-    try {
-      await api("/api/bug", {
-        initData, title, body: text, contact: $("bugContact").value.trim(),
-        website: $("bugWebsite").value, ua: navigator.userAgent
-      });
-      $("bugWrap").innerHTML = `<div class="thanks"><h2>Спасибо!</h2>
-        <p>Отчёт отправлен разработчику. Если нужны детали, с вами свяжутся.</p>
-        <button class="btn ghost" id="bugAgain" type="button" style="margin-top:0">Отправить ещё один</button></div>`;
-      $("bugAgain").onclick = () => render();
-    } catch (err) {
-      send.disabled = false;
-      note(String(err.message) === "429" ? "Слишком много отчётов. Попробуйте позже." : "Не удалось отправить. Проверьте соединение или напишите в Telegram.", "err");
-    }
-  };
-}
-
 function applyCfg() {
   if (!cfg) return;
   document.querySelectorAll("[data-price]").forEach(el => el.textContent = cfg.price + " ⭐");
-  const demo = $("demo"); if (demo) demo.href = cfg.demo;
-  const sup = $("supportLink"); if (sup) sup.href = "https://t.me/" + cfg.support;
+  const sup = $("supportBtn");
+  if (sup && sup.tagName === "A") sup.href = botLink("support");
 }
 
 // ------------------------------ роутер ------------------------------
@@ -587,21 +593,29 @@ function render() {
     if (purchase) showKey(purchase);
     setupNotify(); setupBuy();
   }
-  if (route === "support") setupBugForm();
+  if (route === "support") setupSupport();
 }
 
 window.addEventListener("hashchange", render);
 if (tg && tg.BackButton) tg.BackButton.onClick(() => { location.hash = "#/"; });
 
+function applyConfig(c) {
+  const t0 = Date.now();
+  cfg = c;
+  if (c.release_ts) releaseTs = c.release_ts;
+  if (c.server_ts) skew = c.server_ts - t0;
+}
+
 async function loadConfig() {
   try {
     const t0 = Date.now();
-    cfg = await api("/api/config");
-    if (cfg.release_ts) releaseTs = cfg.release_ts;
-    if (cfg.server_ts) skew = cfg.server_ts - (t0 + Date.now()) / 2;
+    const c = await api("/api/config");
+    applyConfig(c);
+    if (c.server_ts) skew = c.server_ts - (t0 + Date.now()) / 2;
   } catch (e) { cfg = null; }
-  // страница игры зависит от конфига (цена, бот) — перерисуем; остальные просто обновим
-  if ((location.hash || "").startsWith("#/game/")) render(); else { applyCfg(); tick(); }
+  // страницы зависят от конфига (цена, ссылка на бота) — перерисуем
+  const h = location.hash || "";
+  if (h.startsWith("#/game/") || h.startsWith("#/support")) render(); else { applyCfg(); tick(); }
 }
 
 render();
