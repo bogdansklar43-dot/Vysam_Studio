@@ -47,7 +47,8 @@ ADMIN_ID = int(os.getenv("ADMIN_ID", "0"))
 GAME_NAME = os.getenv("GAME_NAME", "MIRRORBRAIN")
 DEMO_URL = os.getenv("DEMO_URL", "https://example.com/demo")
 SUPPORT_USERNAME = os.getenv("SUPPORT_USERNAME", "your_username")  # без @
-PRICE_STARS = int(os.getenv("PRICE_STARS", "20"))
+PRICE_STARS = int(os.getenv("PRICE_STARS", "20"))  # не используется: игра бесплатная
+GAME_URL = os.getenv("GAME_URL", "")  # необязательно: ссылка, откуда скачать игру (появится после релиза)
 DB_PATH = os.getenv("DB_PATH", "purchases.db")
 PORT = int(os.getenv("PORT", "8080"))  # для health-check на Render/Koyeb
 SHOP_URL = os.getenv("SHOP_URL", "")  # https-адрес, где открывается этот сервер (index.html)
@@ -278,18 +279,16 @@ def generate_key() -> str:
 
 
 def main_menu() -> InlineKeyboardMarkup:
-    shop = ([[InlineKeyboardButton(text="🛍 Открыть магазин", web_app=WebAppInfo(url=SHOP_URL))]]
-            if SHOP_URL.startswith("https://") else [])
+    rows = []
+    if SHOP_URL.startswith("https://"):
+        rows.append([InlineKeyboardButton(text="🎮 Страница игры", web_app=WebAppInfo(url=SHOP_URL))])
     if released():
-        buy_row = [[InlineKeyboardButton(text=f"⭐️ Купить полную версию ({PRICE_STARS} ⭐️)", callback_data="buy")]]
+        if GAME_URL.startswith("http"):
+            rows.append([InlineKeyboardButton(text="⬇️ Скачать бесплатно", url=GAME_URL)])
     else:
-        buy_row = [[InlineKeyboardButton(text="🔔 Сообщить мне о выходе", callback_data="notify")]]
-    return InlineKeyboardMarkup(inline_keyboard=[
-        *shop,
-        *buy_row,
-        [InlineKeyboardButton(text="🔑 Мой статус / Ключ", callback_data="status")],
-        [InlineKeyboardButton(text="💬 Поддержка / сообщить о баге", callback_data="support")],
-    ])
+        rows.append([InlineKeyboardButton(text="🔔 Сообщить мне о выходе", callback_data="notify")])
+    rows.append([InlineKeyboardButton(text="💬 Поддержка / сообщить о баге", callback_data="support")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 def release_text() -> str:
@@ -308,8 +307,7 @@ def menu_text() -> str:
     return (
         f"👋 Добро пожаловать!\n\n"
         f"Это бот игры <b>{html.escape(GAME_NAME)}</b>.\n"
-        f"Получите полную версию с персональным "
-        f"ключом активации за <b>{PRICE_STARS} ⭐️</b>."
+        f"Игра уже вышла и она <b>бесплатная</b> 🎉"
     )
 
 
@@ -323,21 +321,8 @@ def purchase_text(row: aiosqlite.Row) -> str:
 
 
 async def send_invoice(message: Message) -> None:
-    if not released():
-        await message.answer(
-            f"⏳ Продажа начнётся {release_text()}.\nНажмите «Сообщить мне о выходе» — напишу сразу.",
-            reply_markup=main_menu(),
-        )
-        return
-    await message.answer(PAY_WARNING)
-    await message.answer_invoice(
-        title=f"{GAME_NAME} — полная версия",
-        description="Полная версия игры и персональный ключ активации.",
-        payload=f"full_access:{message.chat.id}",
-        provider_token="",  # для Telegram Stars всегда пустой
-        currency="XTR",
-        prices=[LabeledPrice(label="Полная версия", amount=PRICE_STARS)],
-    )
+    """Игра бесплатная — оплата не нужна."""
+    await message.answer("Игра бесплатная, платить не нужно 🎉", reply_markup=main_menu())
 
 
 # ============================ ПОЛЬЗОВАТЕЛЬСКИЕ ==========================
@@ -383,9 +368,6 @@ async def cb_notify(call: CallbackQuery) -> None:
 @router.callback_query(F.data == "buy")
 async def cb_buy(call: CallbackQuery) -> None:
     await call.answer()
-    if await get_purchase(call.from_user.id):
-        await call.message.answer("Вы уже приобрели полную версию 🎉 Нажмите «Мой статус / Ключ».")
-        return
     await send_invoice(call.message)
 
 
@@ -480,11 +462,7 @@ async def support_submit(message: Message, state: FSMContext, bot: Bot) -> None:
 # ================================ ОПЛАТА ================================
 @router.pre_checkout_query()
 async def pre_checkout(query: PreCheckoutQuery) -> None:
-    if await get_purchase(query.from_user.id):
-        await query.answer(ok=False,
-                           error_message="Вы уже приобрели полную версию. Повторная оплата не нужна.")
-        return
-    await query.answer(ok=True)
+    await query.answer(ok=False, error_message="Игра бесплатная, платить не нужно.")
 
 
 @router.message(F.successful_payment)
@@ -801,8 +779,6 @@ async def start_web_server(bot: Bot, bot_username: str) -> web.AppRunner:
     app.router.add_get("/health", health)
     app.router.add_get("/api/config", api_config)
     app.router.add_route("OPTIONS", "/api/{tail:.*}", health)
-    app.router.add_post("/api/status", api_status)
-    app.router.add_post("/api/invoice", api_invoice)
     app.router.add_post("/api/notify", api_notify)
     runner = web.AppRunner(app)
     await runner.setup()
@@ -820,13 +796,9 @@ async def release_notifier(bot: Bot) -> None:
 
     text = (
         f"🎉 <b>{html.escape(GAME_NAME)}</b> вышла!\n\n"
-        f"Заходите в магазин — полная версия уже доступна."
+        f"Игра бесплатная — заходите и играйте."
     )
-    if SHOP_URL.startswith("https://"):
-        kb = InlineKeyboardMarkup(inline_keyboard=[[
-            InlineKeyboardButton(text="🛍 Открыть магазин", web_app=WebAppInfo(url=SHOP_URL))]])
-    else:
-        kb = main_menu()
+    kb = main_menu()
 
     sent = failed = 0
     for uid in await pending_subscribers():

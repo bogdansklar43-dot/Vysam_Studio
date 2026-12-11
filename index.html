@@ -245,14 +245,16 @@ nav.tabs a[aria-current="page"]{color:var(--star);background:rgba(217,194,154,.0
 const API = "";
 // Запасной вариант: имя вашего бота без @ (например "vysam_bot"). Нужно, чтобы кнопки «Сообщить о выходе» и
 // «Поддержка» открывали чат с ботом, даже если сайт не смог связаться с сервером.
-const BOT_USERNAME = "";
+const BOT_USERNAME = "Vysam_Studio_bot";
+// Необязательно: ссылка, где скачать бесплатную игру (покажется кнопка после релиза).
+const GAME_URL = "";
 
 // ---- Игры в ленте. Чтобы добавить ещё одну — добавьте объект в этот список. ----
 const GAMES = [
   {
     id: "mirrorbrain",
     title: "MIRRORBRAIN",
-    tags: ["Хоррор", "Инди"],
+    tags: ["Хоррор", "Инди", "Бесплатно"],
     about: "Хоррор от Vysam Studio. Релиз — 27 декабря в 13:00 по Москве."
   }
 ];
@@ -268,7 +270,6 @@ const initData = tg ? tg.initData : "";
 const inTelegram = !!initData;
 const $ = id => document.getElementById(id);
 let cfg = null;
-let purchase = null;
 
 if (tg) {
   tg.ready(); tg.expand();
@@ -317,7 +318,7 @@ function viewFeed() {
         <div class="row">
           <span class="pill${isReleased() ? " live" : ""}">${isReleased() ? "Вышла" : "Скоро"}</span>
           ${isReleased()
-            ? `<span class="price-mini" data-price></span>`
+            ? `<span class="price-mini">Бесплатно</span>`
             : `<span class="cd-mini" data-cd="mini" aria-hidden="true"></span>`}
         </div>
         ${isReleased() ? "" : `<p class="when">Выход: ${RELEASE_LABEL}</p>`}
@@ -340,35 +341,18 @@ function viewGame(g) {
       <div class="tags">${g.tags.map(t => `<span class="tag">${esc(t)}</span>`).join("")}</div>
     </div>
 
-    <div class="key" id="keyBox" role="status">
-      <h2>Игра куплена</h2>
-      <p id="keyDate">Сохраните ключ — он всегда будет здесь и в чате с ботом.</p>
-      <code id="keyVal"></code>
-      <button class="btn ghost" id="copyBtn" type="button">Скопировать ключ</button>
-    </div>
-
     ${soon ? `
     <div class="box" id="soonBox">
       <p class="eyebrow">До выхода осталось</p>
       <div class="cd" data-cd="big" role="timer" aria-label="Обратный отсчёт до выхода игры"></div>
-      <p class="when-big">Выход: <b>${RELEASE_LABEL}</b></p>
+      <p class="when-big">Выход: <b>${RELEASE_LABEL}</b> · игра бесплатная</p>
       <button class="btn" id="notify" type="button">🔔 Сообщить мне о выходе</button>
       <p class="note" id="notifyNote"></p>
     </div>` : `
-    <div class="box" id="ticket">
-      <div class="price">
-        <svg viewBox="0 0 24 24" aria-hidden="true"><path fill="#ffc83d" d="M12 1.8l2.9 6.4 7 .7-5.3 4.7 1.6 6.9L12 16.8 5.8 20.5l1.6-6.9L2.1 8.9l7-.7z"/></svg>
-        <b id="price">–</b>
-        <span>Telegram<br>Stars</span>
-      </div>
-      <ul>
-        <li>Полная версия игры</li>
-        <li>Персональный ключ активации</li>
-        <li>Ключ всегда доступен в боте и на этой странице</li>
-      </ul>
-      <button class="btn" id="buy" type="button" disabled>Загрузка…</button>
-      <p class="msg" id="msg"></p>
-      <p class="note" id="note"></p>
+    <div class="box" id="liveBox">
+      <p class="eyebrow">Игра вышла</p>
+      <p class="when-big" style="margin:0 0 ${GAME_URL ? "18px" : "0"}">MIRRORBRAIN уже доступна — <b>бесплатно</b>.</p>
+      ${GAME_URL ? `<a class="btn" href="${esc(GAME_URL)}" target="_blank" rel="noopener">Скачать бесплатно</a>` : ""}
     </div>`}
 
     <p class="desc">${esc(g.about)}</p>`;
@@ -393,10 +377,9 @@ function viewSupport() {
 
     <section>
       <h2 class="t">Вопросы</h2>
-      <details><summary>Когда выйдет игра?</summary><p>${RELEASE_LABEL}. Нажмите «Сообщить мне о выходе» на странице игры — бот напишет, как только начнётся релиз.</p></details>
-      <details><summary>Где взять звёзды?</summary><p>Звёзды покупаются в самом Telegram: в окне оплаты нажмите «Пополнить» и выберите способ оплаты.</p></details>
-      <details><summary>Меня просят заплатить второй раз</summary><p>Не платите повторно. Откройте магазин из Telegram — ключ покажется сразу. Если нет, напишите в поддержку и укажите свой Telegram ID.</p></details>
-      <details><summary>Как сделать возврат?</summary><p>Напишите в поддержку, мы ответим в личных сообщениях.</p></details>
+      <details><summary>Когда выйдет игра?</summary><p>${RELEASE_LABEL}. Нажмите «Сообщить мне о выходе» на странице игры — бот напишет, как только игра выйдет.</p></details>
+      <details><summary>Игра платная?</summary><p>Нет, игра бесплатная.</p></details>
+      <details><summary>Нашёл баг — что делать?</summary><p>Нажмите «Написать в поддержку» выше и опишите, что случилось. Скриншот или видео очень помогут.</p></details>
     </section>`;
 }
 
@@ -422,52 +405,6 @@ function tick() {
 setInterval(tick, 1000);
 
 // ------------------------------ действия ------------------------------
-function say(text, kind) { const m = $("msg"); if (m) { m.textContent = text || ""; m.className = "msg" + (kind ? " " + kind : ""); } }
-
-function showKey(p) {
-  purchase = p;
-  const box = $("keyBox"); if (!box) return;
-  $("keyVal").textContent = p.key;
-  if (p.date) $("keyDate").textContent = "Куплено: " + p.date + ". Сохраните ключ.";
-  $("copyBtn").onclick = () => navigator.clipboard.writeText(p.key)
-    .then(() => { $("copyBtn").textContent = "Скопировано"; });
-  box.classList.add("show");
-  const t = $("ticket"); if (t) t.style.display = "none";
-  box.scrollIntoView({behavior: "smooth"});
-}
-
-async function refreshStatus() {
-  if (!inTelegram) return false;
-  try { const p = await api("/api/status", {initData}); if (p.purchased) { showKey(p); return true; } } catch (e) {}
-  return false;
-}
-
-async function buy() {
-  const btn = $("buy"); btn.disabled = true; say("");
-  try {
-    const p = await api("/api/invoice", {initData});
-    if (p.purchased) return showKey(p);
-    tg.openInvoice(p.link, async status => {
-      if (status === "paid") {
-        say("Оплата прошла, получаем ключ…");
-        for (let i = 0; i < 6; i++) {           // бот записывает покупку за секунду-две
-          if (await refreshStatus()) return;
-          await new Promise(r => setTimeout(r, 1200));
-        }
-        say("Оплачено. Ключ придёт сообщением от бота.", "ok");
-      } else if (status === "failed") {
-        say("Оплата не прошла. Попробуйте ещё раз.", "err");
-      } else if (status === "cancelled") {
-        say("");
-      }
-      btn.disabled = false;
-    });
-  } catch (e) {
-    say(String(e.message) === "403" ? "Продажа ещё не началась." : "Не удалось открыть оплату. Попробуйте ещё раз или напишите в поддержку.", "err");
-    btn.disabled = false;
-  }
-}
-
 function botLink(start) {
   const name = (cfg && cfg.bot) || BOT_USERNAME;
   return name ? "https://t.me/" + name + "?start=" + start : "";
@@ -551,29 +488,8 @@ async function setupSupport() {
   };
 }
 
-async function setupBuy() {
-  const buyBtn = $("buy"); if (!buyBtn) return;
-  if (!cfg) { buyBtn.textContent = "Магазин недоступен"; say("Сервер не отвечает. Обновите страницу.", "err"); return; }
-  $("price").textContent = cfg.price;
-  if (inTelegram) {
-    if (await refreshStatus()) return;
-    buyBtn.disabled = false; buyBtn.textContent = "Купить за " + cfg.price + " ⭐";
-    buyBtn.onclick = buy;
-    $("note").textContent = "Оплата проходит прямо здесь, в Telegram.";
-  } else {
-    // Звёзды работают только внутри Telegram — из браузера ведём в бота.
-    const a = document.createElement("a");
-    a.className = buyBtn.className; a.id = "buy"; a.target = "_blank"; a.rel = "noopener";
-    a.href = "https://t.me/" + cfg.bot + "?start=buy_from_site";
-    a.textContent = "Купить в Telegram за " + cfg.price + " ⭐";
-    buyBtn.replaceWith(a);
-    $("note").textContent = "Звёзды работают только в Telegram: откроется чат с ботом, оплата — в один тап.";
-  }
-}
-
 function applyCfg() {
   if (!cfg) return;
-  document.querySelectorAll("[data-price]").forEach(el => el.textContent = cfg.price + " ⭐");
   const sup = $("supportBtn");
   if (sup && sup.tagName === "A") sup.href = botLink("support");
 }
@@ -597,8 +513,7 @@ function render() {
   tick();
   applyCfg();
   if (route === "game") {
-    if (purchase) showKey(purchase);
-    setupNotify(); setupBuy();
+    setupNotify();
   }
   if (route === "support") setupSupport();
 }
