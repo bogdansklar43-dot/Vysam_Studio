@@ -243,14 +243,17 @@ nav.tabs a[aria-current="page"]{color:var(--star);background:rgba(217,194,154,.0
 // Пусто = сайт открыт с того же адреса, где работает бот.
 // Если index.html лежит на другом хостинге — впишите сюда https-адрес сервера с ботом.
 const API = "";
+// Запасной вариант: имя вашего бота без @ (например "vysam_bot"). Нужно, чтобы кнопки «Сообщить о выходе» и
+// «Поддержка» открывали чат с ботом, даже если сайт не смог связаться с сервером.
+const BOT_USERNAME = "";
 
 // ---- Игры в ленте. Чтобы добавить ещё одну — добавьте объект в этот список. ----
 const GAMES = [
   {
     id: "mirrorbrain",
     title: "MIRRORBRAIN",
-    tags: ["Хоррор", "PS1-стиль", "Инди"],
-    about: "Хоррор от Vysam Studio в глитч-эстетике PS1. Релиз — 27 декабря в 13:00 по Москве."
+    tags: ["Хоррор", "Инди"],
+    about: "Хоррор от Vysam Studio. Релиз — 27 декабря в 13:00 по Москве."
   }
 ];
 
@@ -465,7 +468,10 @@ async function buy() {
   }
 }
 
-function botLink(start) { return cfg && cfg.bot ? "https://t.me/" + cfg.bot + "?start=" + start : ""; }
+function botLink(start) {
+  const name = (cfg && cfg.bot) || BOT_USERNAME;
+  return name ? "https://t.me/" + name + "?start=" + start : "";
+}
 
 // Открывает чат с ботом (внутри Telegram — без выхода из приложения).
 function openBot(start) {
@@ -521,7 +527,7 @@ async function setupNotify() {
     } catch (e) {
       await ensureCfg();
       if (!on && openBot("notify")) note.textContent = "Нажмите «Запустить» в чате с ботом — и подписка включится.";
-      else note.textContent = "Не получилось. Попробуйте ещё раз чуть позже.";
+      else note.textContent = "Нет связи с сервером бота. Администратору: проверьте адрес API и BOT_USERNAME в index.html.";
     }
     b.disabled = false;
   };
@@ -539,7 +545,8 @@ async function setupSupport() {
   }
   b.onclick = async () => {
     b.disabled = true;
-    if (!(await ensureCfg()) || !openBot("support")) note.textContent = "Сервер не отвечает. Обновите страницу и попробуйте ещё раз.";
+    await ensureCfg();
+    if (!openBot("support")) note.textContent = "Нет связи с сервером бота. Администратору: проверьте адрес API и BOT_USERNAME в index.html.";
     b.disabled = false;
   };
 }
