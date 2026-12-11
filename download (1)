@@ -1,3 +1,10 @@
-.env
-purchases.db
-__pycache__/
+BOT_TOKEN=123456:ABC-your-token-from-BotFather
+ADMIN_ID=123456789
+GAME_NAME=Моя игра
+DEMO_URL=https://example.com/demo
+SUPPORT_USERNAME=your_username
+PRICE_STARS=20
+DB_PATH=purchases.db
+
+# Адрес, где открывается сайт-магазин (https). Нужен для кнопки «Открыть магазин» в боте
+SHOP_URL=

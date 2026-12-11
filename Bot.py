@@ -14,7 +14,7 @@ import secrets
 import string
 import tempfile
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import parse_qsl
 
@@ -23,7 +23,7 @@ from aiohttp import web
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
-from aiogram.exceptions import TelegramAPIError
+from aiogram.exceptions import TelegramAPIError, TelegramForbiddenError, TelegramRetryAfter
 from aiogram.filters import Command, CommandObject, CommandStart
 from aiogram.types import (
     CallbackQuery,
@@ -42,7 +42,7 @@ load_dotenv()
 # ============================== НАСТРОЙКИ ==============================
 BOT_TOKEN = os.getenv("BOT_TOKEN", "")
 ADMIN_ID = int(os.getenv("ADMIN_ID", "0"))
-GAME_NAME = os.getenv("GAME_NAME", "Моя игра")
+GAME_NAME = os.getenv("GAME_NAME", "MIRRORBRAIN")
 DEMO_URL = os.getenv("DEMO_URL", "https://example.com/demo")
 SUPPORT_USERNAME = os.getenv("SUPPORT_USERNAME", "your_username")  # без @
 PRICE_STARS = int(os.getenv("PRICE_STARS", "20"))
@@ -51,6 +51,9 @@ PORT = int(os.getenv("PORT", "8080"))  # для health-check на Render/Koyeb
 SHOP_URL = os.getenv("SHOP_URL", "")  # https-адрес, где открывается этот сервер (index.html)
 CORS_ORIGIN = os.getenv("CORS_ORIGIN", "*")  # если index.html лежит на другом домене
 INDEX_PATH = Path(__file__).with_name("index.html")
+# Дата и время релиза (по Москве). Можно поменять в .env: RELEASE_AT=2026-12-27T13:00:00+03:00
+RELEASE_AT = datetime.fromisoformat(os.getenv("RELEASE_AT", "2026-12-27T13:00:00+03:00"))
+BUG_LIMIT_PER_HOUR = 5  # сколько баг-репортов можно отправить за час с одного аккаунта/IP
 # ========================================================================
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -77,7 +80,36 @@ async def init_db() -> None:
             )
             """
         )
+        await db.execute(
+            """
+            CREATE TABLE IF NOT EXISTS subscribers (
+                user_id INTEGER PRIMARY KEY,
+                username TEXT,
+                full_name TEXT,
+                subscribed_at TEXT NOT NULL,
+                notified INTEGER NOT NULL DEFAULT 0
+            )
+            """
+        )
+        await db.execute(
+            """
+            CREATE TABLE IF NOT EXISTS bug_reports (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER,
+                username TEXT,
+                title TEXT NOT NULL,
+                body TEXT NOT NULL,
+                contact TEXT,
+                client_info TEXT,
+                created_at TEXT NOT NULL
+            )
+            """
+        )
         await db.commit()
+
+
+def released() -> bool:
+    return datetime.now(timezone.utc) >= RELEASE_AT
 
 
 async def get_purchase(user_id: int) -> aiosqlite.Row | None:
@@ -113,6 +145,63 @@ async def list_purchases() -> list[aiosqlite.Row]:
         return await cur.fetchall()
 
 
+async def is_subscribed(user_id: int) -> bool:
+    async with aiosqlite.connect(DB_PATH) as db:
+        cur = await db.execute("SELECT 1 FROM subscribers WHERE user_id = ?", (user_id,))
+        return await cur.fetchone() is not None
+
+
+async def set_subscribed(user_id: int, username: str | None, full_name: str, on: bool) -> None:
+    async with aiosqlite.connect(DB_PATH) as db:
+        if on:
+            await db.execute(
+                "INSERT OR IGNORE INTO subscribers (user_id, username, full_name, subscribed_at) "
+                "VALUES (?, ?, ?, ?)",
+                (user_id, username, full_name, datetime.now(timezone.utc).isoformat(timespec="seconds")),
+            )
+        else:
+            await db.execute("DELETE FROM subscribers WHERE user_id = ?", (user_id,))
+        await db.commit()
+
+
+async def pending_subscribers() -> list[int]:
+    async with aiosqlite.connect(DB_PATH) as db:
+        cur = await db.execute("SELECT user_id FROM subscribers WHERE notified = 0")
+        return [r[0] for r in await cur.fetchall()]
+
+
+async def mark_notified(user_id: int) -> None:
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("UPDATE subscribers SET notified = 1 WHERE user_id = ?", (user_id,))
+        await db.commit()
+
+
+async def count_subscribers() -> int:
+    async with aiosqlite.connect(DB_PATH) as db:
+        cur = await db.execute("SELECT COUNT(*) FROM subscribers")
+        return int((await cur.fetchone())[0])
+
+
+async def add_bug(user_id: int | None, username: str | None, title: str, body: str,
+                  contact: str, client_info: str) -> int:
+    async with aiosqlite.connect(DB_PATH) as db:
+        cur = await db.execute(
+            "INSERT INTO bug_reports (user_id, username, title, body, contact, client_info, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (user_id, username, title, body, contact, client_info,
+             datetime.now(timezone.utc).isoformat(timespec="seconds")),
+        )
+        await db.commit()
+        return int(cur.lastrowid)
+
+
+async def last_bugs(limit: int = 10) -> list[aiosqlite.Row]:
+    async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        cur = await db.execute("SELECT * FROM bug_reports ORDER BY id DESC LIMIT ?", (limit,))
+        return await cur.fetchall()
+
+
 async def merge_backup(path: str) -> int:
     """Добавляет покупки из файла бэкапа в текущую БД (существующие не трогает)."""
     async with aiosqlite.connect(DB_PATH) as db:
@@ -125,6 +214,13 @@ async def merge_backup(path: str) -> int:
             "SELECT user_id, username, full_name, purchased_at, stars, license_key, charge_id "
             "FROM old.purchases"
         )
+        try:  # подписчиков на релиз тоже возвращаем (в старых бэкапах таблицы может не быть)
+            await db.execute(
+                "INSERT OR IGNORE INTO subscribers (user_id, username, full_name, subscribed_at, notified) "
+                "SELECT user_id, username, full_name, subscribed_at, notified FROM old.subscribers"
+            )
+        except aiosqlite.Error:
+            pass
         await db.commit()
         await db.execute("DETACH DATABASE old")
         cur = await db.execute("SELECT COUNT(*) FROM purchases")
@@ -160,16 +256,32 @@ def generate_key() -> str:
 def main_menu() -> InlineKeyboardMarkup:
     shop = ([[InlineKeyboardButton(text="🛍 Открыть магазин", web_app=WebAppInfo(url=SHOP_URL))]]
             if SHOP_URL.startswith("https://") else [])
+    if released():
+        buy_row = [[InlineKeyboardButton(text=f"⭐️ Купить полную версию ({PRICE_STARS} ⭐️)", callback_data="buy")]]
+    else:
+        buy_row = [[InlineKeyboardButton(text="🔔 Сообщить мне о выходе", callback_data="notify")]]
     return InlineKeyboardMarkup(inline_keyboard=[
         *shop,
         [InlineKeyboardButton(text="🎮 Скачать бесплатную демо-версию", url=DEMO_URL)],
-        [InlineKeyboardButton(text=f"⭐️ Купить полную версию ({PRICE_STARS} ⭐️)", callback_data="buy")],
+        *buy_row,
         [InlineKeyboardButton(text="🔑 Мой статус / Ключ", callback_data="status")],
         [InlineKeyboardButton(text="💬 Поддержка", url=f"https://t.me/{SUPPORT_USERNAME}")],
     ])
 
 
+def release_text() -> str:
+    msk = RELEASE_AT.astimezone(timezone(timedelta(hours=3)))
+    return msk.strftime("%d.%m.%Y в %H:%M по МСК")
+
+
 def menu_text() -> str:
+    if not released():
+        return (
+            f"👋 Добро пожаловать!\n\n"
+            f"Это бот игры <b>{html.escape(GAME_NAME)}</b>.\n"
+            f"Выход: <b>{release_text()}</b>.\n"
+            f"Нажмите «Сообщить мне о выходе» — и я напишу, как только игра появится."
+        )
     return (
         f"👋 Добро пожаловать!\n\n"
         f"Это бот игры <b>{html.escape(GAME_NAME)}</b>.\n"
@@ -188,6 +300,12 @@ def purchase_text(row: aiosqlite.Row) -> str:
 
 
 async def send_invoice(message: Message) -> None:
+    if not released():
+        await message.answer(
+            f"⏳ Продажа начнётся {release_text()}.\nНажмите «Сообщить мне о выходе» — напишу сразу.",
+            reply_markup=main_menu(),
+        )
+        return
     await message.answer(PAY_WARNING)
     await message.answer_invoice(
         title=f"{GAME_NAME} — полная версия",
@@ -202,6 +320,15 @@ async def send_invoice(message: Message) -> None:
 # ============================ ПОЛЬЗОВАТЕЛЬСКИЕ ==========================
 @router.message(CommandStart(deep_link=True))
 async def start_deeplink(message: Message, command: CommandObject) -> None:
+    if command.args == "notify":
+        u = message.from_user
+        await set_subscribed(u.id, u.username, u.full_name, True)
+        await message.answer(
+            f"🔔 Готово! Я напишу вам, когда <b>{html.escape(GAME_NAME)}</b> выйдет "
+            f"({release_text()}).",
+            reply_markup=main_menu(),
+        )
+        return
     if command.args == "buy_from_site":
         if await get_purchase(message.from_user.id):
             await message.answer("Вы уже приобрели полную версию 🎉")
@@ -216,6 +343,13 @@ async def start_deeplink(message: Message, command: CommandObject) -> None:
 @router.message(CommandStart())
 async def start(message: Message) -> None:
     await message.answer(menu_text(), reply_markup=main_menu())
+
+
+@router.callback_query(F.data == "notify")
+async def cb_notify(call: CallbackQuery) -> None:
+    u = call.from_user
+    await set_subscribed(u.id, u.username, u.full_name, True)
+    await call.answer("Готово! Напишу, когда игра выйдет 🔔", show_alert=True)
 
 
 @router.callback_query(F.data == "buy")
@@ -312,6 +446,24 @@ async def successful_payment(message: Message, bot: Bot) -> None:
 async def admin_stats(message: Message) -> None:
     count, total = await get_stats()
     await message.answer(f"📊 <b>Статистика</b>\n\nПокупок: {count}\nЗаработано: {total} ⭐️")
+
+
+@admin_router.message(Command("bugs"))
+async def admin_bugs(message: Message) -> None:
+    rows = await last_bugs(10)
+    if not rows:
+        await message.answer("Баг-репортов пока нет.")
+        return
+    parts = []
+    for r in rows:
+        who = f"@{r['username']}" if r["username"] else (str(r["user_id"]) if r["user_id"] else "аноним")
+        parts.append(f"<b>#{r['id']}</b> {html.escape(r['title'])} — {html.escape(who)} ({r['created_at']} UTC)")
+    await message.answer("🐞 <b>Последние баги</b>\n\n" + "\n".join(parts))
+
+
+@admin_router.message(Command("subs"))
+async def admin_subs(message: Message) -> None:
+    await message.answer(f"🔔 Подписано на уведомление о выходе: {await count_subscribers()}")
 
 
 @admin_router.message(Command("gifts"))
@@ -454,7 +606,77 @@ async def api_config(request: web.Request) -> web.Response:
     return web.json_response({
         "game": GAME_NAME, "price": PRICE_STARS, "demo": DEMO_URL,
         "support": SUPPORT_USERNAME, "bot": request.app["bot_username"],
+        "release_ts": int(RELEASE_AT.timestamp() * 1000),
+        "server_ts": int(time.time() * 1000),
+        "released": released(),
     })
+
+
+async def api_notify(request: web.Request) -> web.Response:
+    """Подписка на сообщение о выходе. on=true/false — включить/выключить, без on — просто статус."""
+    try:
+        data = await request.json()
+    except Exception:  # noqa: BLE001
+        data = {}
+    user = verify_init_data(str(data.get("initData", "")))
+    if not user:
+        raise web.HTTPUnauthorized(text="bad initData")
+    if "on" in data:
+        await set_subscribed(user["id"], user.get("username"),
+                             " ".join(filter(None, [user.get("first_name"), user.get("last_name")])),
+                             bool(data["on"]))
+    return web.json_response({"subscribed": await is_subscribed(user["id"])})
+
+
+_bug_log: dict[str, list[float]] = {}
+
+
+def _rate_ok(key: str) -> bool:
+    now = time.time()
+    hits = [t for t in _bug_log.get(key, []) if now - t < 3600]
+    if len(hits) >= BUG_LIMIT_PER_HOUR:
+        _bug_log[key] = hits
+        return False
+    hits.append(now)
+    _bug_log[key] = hits
+    return True
+
+
+async def api_bug(request: web.Request) -> web.Response:
+    """Баг-репорт со страницы «Поддержка». Работает и из Telegram, и из обычного браузера."""
+    try:
+        data = await request.json()
+    except Exception:  # noqa: BLE001
+        raise web.HTTPBadRequest(text="bad json")
+    if str(data.get("website", "")).strip():  # honeypot для ботов
+        return web.json_response({"ok": True})
+    title = str(data.get("title", "")).strip()[:100]
+    body = str(data.get("body", "")).strip()[:2000]
+    contact = str(data.get("contact", "")).strip()[:100]
+    client_info = str(data.get("ua", "")).strip()[:200]
+    if len(title) < 3 or len(body) < 10:
+        raise web.HTTPBadRequest(text="too short")
+
+    user = verify_init_data(str(data.get("initData", ""))) if data.get("initData") else None
+    ip = (request.headers.get("X-Forwarded-For", "").split(",")[0].strip() or request.remote or "?")
+    if not _rate_ok(f"u{user['id']}" if user else f"ip{ip}"):
+        raise web.HTTPTooManyRequests(text="rate limit")
+
+    uid, uname = (user["id"], user.get("username")) if user else (None, None)
+    bug_id = await add_bug(uid, uname, title, body, contact, client_info)
+    who = (f"@{uname}" if uname else f"ID {uid}") if user else "аноним (браузер)"
+    try:
+        await request.app["bot"].send_message(
+            ADMIN_ID,
+            f"🐞 <b>Баг #{bug_id}</b>: {html.escape(title)}\n"
+            f"От: {html.escape(who)}"
+            + (f"\nСвязь: {html.escape(contact)}" if contact else "")
+            + f"\n\n{html.escape(body)}"
+            + (f"\n\n<i>{html.escape(client_info)}</i>" if client_info else ""),
+        )
+    except TelegramAPIError as e:
+        log.error("Не удалось отправить баг админу: %s", e)
+    return web.json_response({"ok": True, "id": bug_id})
 
 
 async def api_status(request: web.Request) -> web.Response:
@@ -467,6 +689,8 @@ async def api_invoice(request: web.Request) -> web.Response:
     row = await get_purchase(user["id"])
     if row:
         return web.json_response(_purchase_json(row))
+    if not released() and user["id"] != ADMIN_ID:  # до релиза покупка закрыта (админ может тестировать)
+        raise web.HTTPForbidden(text="not released")
     link = await request.app["bot"].create_invoice_link(
         title=f"{GAME_NAME} — полная версия",
         description="Полная версия игры и персональный ключ активации.",
@@ -505,11 +729,52 @@ async def start_web_server(bot: Bot, bot_username: str) -> web.AppRunner:
     app.router.add_route("OPTIONS", "/api/{tail:.*}", health)
     app.router.add_post("/api/status", api_status)
     app.router.add_post("/api/invoice", api_invoice)
+    app.router.add_post("/api/notify", api_notify)
+    app.router.add_post("/api/bug", api_bug)
     runner = web.AppRunner(app)
     await runner.setup()
     await web.TCPSite(runner, "0.0.0.0", PORT).start()
     log.info("Сайт-магазин и API запущены на порту %s", PORT)
     return runner
+
+
+# ====================== УВЕДОМЛЕНИЕ О ВЫХОДЕ ===========================
+async def release_notifier(bot: Bot) -> None:
+    """Ждёт момента релиза и один раз пишет всем, кто нажал «Сообщить мне о выходе»."""
+    while not released():
+        left = (RELEASE_AT - datetime.now(timezone.utc)).total_seconds()
+        await asyncio.sleep(max(1.0, min(left, 3600)))
+
+    text = (
+        f"🎉 <b>{html.escape(GAME_NAME)}</b> вышла!\n\n"
+        f"Заходите в магазин — полная версия уже доступна."
+    )
+    if SHOP_URL.startswith("https://"):
+        kb = InlineKeyboardMarkup(inline_keyboard=[[
+            InlineKeyboardButton(text="🛍 Открыть магазин", web_app=WebAppInfo(url=SHOP_URL))]])
+    else:
+        kb = main_menu()
+
+    sent = failed = 0
+    for uid in await pending_subscribers():
+        for attempt in range(2):
+            try:
+                await bot.send_message(uid, text, reply_markup=kb)
+                sent += 1
+                break
+            except TelegramRetryAfter as e:
+                await asyncio.sleep(e.retry_after + 1)
+                continue
+            except (TelegramForbiddenError, TelegramAPIError):
+                failed += 1  # пользователь заблокировал бота и т.п.
+                break
+        await mark_notified(uid)
+        await asyncio.sleep(0.05)  # лимит Telegram ~30 сообщений в секунду
+    log.info("Уведомления о релизе: отправлено %s, не доставлено %s", sent, failed)
+    try:
+        await bot.send_message(ADMIN_ID, f"🔔 Рассылка о выходе: доставлено {sent}, не доставлено {failed}.")
+    except TelegramAPIError:
+        pass
 
 
 # ================================ MAIN ==================================
@@ -536,10 +801,12 @@ async def main() -> None:
 
     me = await bot.get_me()
     runner = await start_web_server(bot, me.username or "")
+    notifier = asyncio.create_task(release_notifier(bot))
     try:
         await bot.delete_webhook(drop_pending_updates=True)
         await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
     finally:
+        notifier.cancel()
         await runner.cleanup()
         await bot.session.close()
 
